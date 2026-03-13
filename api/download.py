@@ -1,35 +1,35 @@
 from http.server import BaseHTTPRequestHandler
 import json
-import subprocess
 import urllib.parse
-import os
 
 class handler(BaseHTTPRequestHandler):
 
+    def log_message(self, format, *args):
+        pass  # suppress default logs
+
     def do_OPTIONS(self):
         self.send_response(200)
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self._cors()
         self.end_headers()
 
     def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        params = urllib.parse.parse_qs(parsed.query)
-        url = params.get('url', [''])[0]
+        parsed  = urllib.parse.urlparse(self.path)
+        params  = urllib.parse.parse_qs(parsed.query)
+        url     = params.get('url',     [''])[0]
         quality = params.get('quality', ['best'])[0]
 
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*')
+        self._cors()
         self.end_headers()
 
         if not url:
-            self.wfile.write(json.dumps({'error': 'No URL provided'}).encode())
+            self._write({'error': 'No URL provided'})
             return
 
         try:
-            # Map quality to yt-dlp format
+            import yt_dlp  # installed via requirements.txt — NOT subprocess!
+
             fmt_map = {
                 'best':  'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
                 '1080':  'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]',
@@ -41,80 +41,110 @@ class handler(BaseHTTPRequestHandler):
             }
             fmt = fmt_map.get(quality, fmt_map['best'])
 
-            # Get video info + direct URLs using yt-dlp
-            cmd = [
-                'yt-dlp',
-                '--dump-json',
-                '--no-playlist',
-                '--format', fmt,
-                url
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            ydl_opts = {
+                'format':      fmt,
+                'quiet':       True,
+                'no_warnings': True,
+                'noplaylist':  True,
+                'skip_download': True,
+            }
 
-            if result.returncode != 0:
-                err = result.stderr.strip().split('\n')[-1]
-                self.wfile.write(json.dumps({'error': err or 'Could not process video'}).encode())
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+
+            if not info:
+                self._write({'error': 'Could not extract video info'})
                 return
 
-            info = json.loads(result.stdout)
-
-            # Build response
             formats = []
+            raw = info.get('formats') or []
 
-            # Add requested format first
-            if info.get('url'):
-                ext = info.get('ext', 'mp4')
-                height = info.get('height', '')
-                tbr = info.get('tbr', '')
+            # Combined video+audio streams (best for direct download)
+            combined = [
+                f for f in raw
+                if f.get('vcodec', 'none') != 'none'
+                and f.get('acodec', 'none') != 'none'
+                and f.get('url')
+            ]
+            combined.sort(key=lambda x: x.get('height') or 0, reverse=True)
+
+            seen = set()
+            for f in combined:
+                h   = f.get('height') or 0
+                ext = f.get('ext', 'mp4')
+                dl  = f.get('url', '')
+                if not dl or h in seen:
+                    continue
+                seen.add(h)
+                fs = f.get('filesize') or f.get('filesize_approx') or 0
                 formats.append({
-                    'label': f"{height}p · {ext.upper()}" if height else f"Best · {ext.upper()}",
-                    'sub': f"{round(info.get('filesize',0)/1048576,1)}MB" if info.get('filesize') else quality.upper(),
-                    'url': info['url'],
-                    'ext': ext,
-                    'filename': f"video_{height}p.{ext}" if height else f"video.{ext}"
+                    'label':    f"{h}p · {ext.upper()}",
+                    'sub':      f"{round(fs/1048576,1)} MB" if fs else f"{h}p",
+                    'url':      dl,
+                    'ext':      ext,
+                    'filename': f"video_{h}p.{ext}"
                 })
 
-            # Also get all available formats
-            cmd2 = ['yt-dlp', '--list-formats', '--dump-json', '--no-playlist', url]
-            result2 = subprocess.run(
-                ['yt-dlp', '--dump-json', '--no-playlist',
-                 '--format', 'bestvideo[ext=mp4]+bestaudio/bestvideo+bestaudio/best',
-                 url],
-                capture_output=True, text=True, timeout=30
-            )
-            if result2.returncode == 0:
-                info2 = json.loads(result2.stdout)
-                # Get requested_downloads or formats
-                for f in (info2.get('formats') or []):
-                    u = f.get('url', '')
-                    if not u or not f.get('vcodec') or f.get('vcodec') == 'none':
-                        continue
-                    h = f.get('height', 0)
-                    e = f.get('ext', 'mp4')
-                    if h and e == 'mp4' and u not in [x['url'] for x in formats]:
-                        fs = f.get('filesize') or f.get('filesize_approx', 0)
-                        formats.append({
-                            'label': f"{h}p · MP4",
-                            'sub': f"{round(fs/1048576,1)}MB" if fs else f"{h}p",
-                            'url': u,
-                            'ext': 'mp4',
-                            'filename': f"video_{h}p.mp4"
-                        })
+            # Audio-only formats
+            audio = [
+                f for f in raw
+                if f.get('vcodec', 'none') == 'none'
+                and f.get('acodec', 'none') != 'none'
+                and f.get('url')
+            ]
+            audio.sort(key=lambda x: x.get('abr') or x.get('tbr') or 0, reverse=True)
+            for f in audio[:2]:
+                ext = f.get('ext', 'm4a')
+                abr = f.get('abr') or f.get('tbr') or ''
+                dl  = f.get('url', '')
+                if dl:
+                    br = f"{int(abr)}kbps" if abr else ''
+                    formats.append({
+                        'label':    f"🎵 Audio · {br} · {ext.upper()}".replace(' · ·', ' ·'),
+                        'sub':      'Audio only',
+                        'url':      dl,
+                        'ext':      ext,
+                        'filename': f"audio.{ext}"
+                    })
 
-            # Sort by height
-            formats.sort(key=lambda x: int(x['label'].split('p')[0]) if x['label'][0].isdigit() else 0, reverse=True)
-            formats = formats[:6]  # max 6 options
+            # Fallback: use top-level url if no formats parsed
+            if not formats and info.get('url'):
+                ext = info.get('ext', 'mp4')
+                h   = info.get('height', '')
+                formats.append({
+                    'label':    f"{h}p · {ext.upper()}" if h else f"Best · {ext.upper()}",
+                    'sub':      quality.upper(),
+                    'url':      info['url'],
+                    'ext':      ext,
+                    'filename': f"video.{ext}"
+                })
 
-            response = {
-                'title': info.get('title', 'Video'),
+            if not formats:
+                self._write({'error': 'No downloadable formats found. Video may be private or geo-restricted.'})
+                return
+
+            self._write({
+                'title':     info.get('title', 'Video'),
                 'thumbnail': info.get('thumbnail', ''),
-                'duration': info.get('duration', 0),
-                'uploader': info.get('uploader', ''),
-                'formats': formats
-            }
-            self.wfile.write(json.dumps(response).encode())
+                'duration':  info.get('duration', 0),
+                'uploader':  info.get('uploader', ''),
+                'formats':   formats[:8]
+            })
 
-        except subprocess.TimeoutExpired:
-            self.wfile.write(json.dumps({'error': 'Request timed out. Try again.'}).encode())
         except Exception as e:
-            self.wfile.write(json.dumps({'error': str(e)}).encode())
+            msg = str(e)
+            if 'Sign in' in msg or 'login' in msg.lower():
+                msg = 'This video requires login or is age-restricted.'
+            elif 'private' in msg.lower():
+                msg = 'This video is private.'
+            elif 'not available' in msg.lower():
+                msg = 'Video not available in this region.'
+            self._write({'error': msg})
+
+    def _cors(self):
+        self.send_header('Access-Control-Allow-Origin',  '*')
+        self.send_header('Access-Control-Allow-Methods', 'GET, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+
+    def _write(self, data):
+        self.wfile.write(json.dumps(data).encode())
